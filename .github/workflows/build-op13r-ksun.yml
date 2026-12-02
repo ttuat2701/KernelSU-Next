@@ -4,6 +4,11 @@ permissions:
   contents: write
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-op13r-ksun.yml'
   workflow_dispatch:
     inputs:
       enable_susfs:
@@ -55,6 +60,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve build configuration
+        id: cfg
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            OPT_SUSFS="${{ inputs.enable_susfs }}"
+            OPT_BBG="${{ inputs.enable_bbg }}"
+            OPT_LTO="${{ inputs.lto }}"
+            OPT_LOCALVERSION="${{ inputs.localversion }}"
+            OPT_TIMESTAMP="${{ inputs.build_timestamp }}"
+            OPT_RELEASE="${{ inputs.make_release }}"
+          else
+            OPT_SUSFS="true"
+            OPT_BBG="false"
+            OPT_LTO="none"
+            OPT_LOCALVERSION="-android14-11-o-gffc54a6d2287"
+            OPT_TIMESTAMP="Mon May 18 10:30:36 UTC 2026"
+            OPT_RELEASE="false"
+          fi
+
+          {
+            echo "OPT_SUSFS=$OPT_SUSFS"
+            echo "OPT_BBG=$OPT_BBG"
+            echo "OPT_LTO=$OPT_LTO"
+            echo "OPT_LOCALVERSION=$OPT_LOCALVERSION"
+            echo "OPT_TIMESTAMP=$OPT_TIMESTAMP"
+            echo "OPT_RELEASE=$OPT_RELEASE"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "susfs=$OPT_SUSFS"
+            echo "lto=$OPT_LTO"
+            echo "flavor=$([ "$OPT_SUSFS" = "true" ] && echo SUSFS || echo vanilla)"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -70,9 +110,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: op13r-6.1.141-${{ inputs.lto }}-${{ inputs.enable_susfs }}-${{ github.run_id }}
+          key: op13r-6.1.141-${{ steps.cfg.outputs.lto }}-${{ steps.cfg.outputs.susfs }}-${{ github.run_id }}
           restore-keys: |
-            op13r-6.1.141-${{ inputs.lto }}-${{ inputs.enable_susfs }}-
+            op13r-6.1.141-${{ steps.cfg.outputs.lto }}-${{ steps.cfg.outputs.susfs }}-
             op13r-6.1.141-
 
       - name: Configure ccache
@@ -137,7 +177,7 @@ jobs:
           rm -f common/android/abi_gki_protected_exports_* || true
           sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
 
-          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+          if [ "$OPT_SUSFS" = "true" ]; then
             KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
             KSU_BRANCH="dev-susfs"
           else
@@ -175,7 +215,7 @@ jobs:
           fi
 
       - name: Apply SUSFS patches (android14-6.1 / 6.1.141)
-        if: ${{ inputs.enable_susfs == true }}
+        if: ${{ env.OPT_SUSFS == 'true' }}
         run: |
           set -euo pipefail
           git clone -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "${{ github.workspace }}/susfs4ksu"
@@ -218,7 +258,7 @@ jobs:
           fi
 
       - name: Apply Baseband Guard (optional)
-        if: ${{ inputs.enable_bbg == true }}
+        if: ${{ env.OPT_BBG == 'true' }}
         run: |
           set -euo pipefail
           cd "$KP_DIR"
@@ -245,7 +285,7 @@ jobs:
           CONFIG_FRAME_WARN=0
           EOF
 
-          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+          if [ "$OPT_SUSFS" = "true" ]; then
             cat >> arch/arm64/configs/gki_defconfig << 'EOF'
           CONFIG_KSU_KPROBES_HOOK=n
           CONFIG_KSU_SUSFS=y
@@ -273,20 +313,20 @@ jobs:
           export KBUILD_BUILD_USER="build-user"
           export KBUILD_BUILD_HOST="build-host"
           export KBUILD_BUILD_VERSION="1"
-          export KBUILD_BUILD_TIMESTAMP="${{ inputs.build_timestamp }}"
-          export SOURCE_DATE_EPOCH="$(date -u -d "${{ inputs.build_timestamp }}" +%s 2>/dev/null || echo 1779100236)"
+          export KBUILD_BUILD_TIMESTAMP="$OPT_TIMESTAMP"
+          export SOURCE_DATE_EPOCH="$(date -u -d "$OPT_TIMESTAMP" +%s 2>/dev/null || echo 1779100236)"
           export KCFLAGS="-Wno-error -D__ANDROID_COMMON_KERNEL__"
 
           OUT=out
           mkdir -p "$OUT"
           make O="$OUT" gki_defconfig
 
-          scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${{ inputs.localversion }}"
+          scripts/config --file "$OUT/.config" --set-str LOCALVERSION "$OPT_LOCALVERSION"
           scripts/config --file "$OUT/.config" -d LOCALVERSION_AUTO || true
           sed -i 's/scm_version="$(scm_version --short)"/scm_version=""/' scripts/setlocalversion
 
           scripts/config --file "$OUT/.config" -e LTO_CLANG -d LTO_CLANG_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
-          if [ "${{ inputs.lto }}" = "thin" ]; then
+          if [ "$OPT_LTO" = "thin" ]; then
             scripts/config --file "$OUT/.config" -e LTO_CLANG_THIN
           else
             scripts/config --file "$OUT/.config" -e LTO_CLANG_NONE
@@ -312,7 +352,7 @@ jobs:
 
           cd "$AK3_DIR"
           sed -i 's/do.check_boot_version=.*/do.check_boot_version=0/' anykernel.sh
-          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+          if [ "$OPT_SUSFS" = "true" ]; then
             ZIP_NAME="AK3_OP13R_6.1.141_KSUN_${KSU_VER}_SUSFS_${SUSFS_VER}.zip"
           else
             ZIP_NAME="AK3_OP13R_6.1.141_KSUN_${KSU_VER}.zip"
@@ -324,8 +364,8 @@ jobs:
             echo "## Build Summary (OnePlus 13R - 6.1.141)"
             echo "- **KernelSU Next:** v${KSU_VER} (\`${KSU_TAG}\`, commit \`${KSU_SHA}\`)"
             echo "- **SUSFS:** ${SUSFS_VER:-disabled}"
-            echo "- **BBG:** ${{ inputs.enable_bbg }}"
-            echo "- **LTO:** ${{ inputs.lto }}"
+            echo "- **BBG:** ${OPT_BBG}"
+            echo "- **LTO:** ${OPT_LTO}"
             echo "- **Image SHA256:** \`$(sha256sum "$OUT_DIST/Image" | awk '{print $1}')\`"
             echo "- **AnyKernel3 SHA256:** \`$(sha256sum "$OUT_DIST/$ZIP_NAME" | awk '{print $1}')\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -333,12 +373,12 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: OP13R-6.1.141-KSUN-${{ inputs.enable_susfs && 'SUSFS' || 'vanilla' }}
+          name: OP13R-6.1.141-KSUN-${{ steps.cfg.outputs.flavor }}
           path: ${{ github.workspace }}/dist/*
           retention-days: 30
 
       - name: Create GitHub Release (optional)
-        if: ${{ inputs.make_release == true }}
+        if: ${{ env.OPT_RELEASE == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: op13r-6.1.141-r${{ github.run_number }}
