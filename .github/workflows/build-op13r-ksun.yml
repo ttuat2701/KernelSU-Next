@@ -1,0 +1,346 @@
+name: Build OnePlus 13R GKI (KernelSU Next + SUSFS)
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_susfs:
+        description: 'Integrate SUSFS root-hiding patches (recommended)'
+        required: true
+        type: boolean
+        default: true
+      enable_bbg:
+        description: 'Enable Baseband Guard LSM partition protection (false = closer to stock LSM)'
+        required: true
+        type: boolean
+        default: false
+      lto:
+        description: 'Link Time Optimization (none = matches stock boot.img & faster CI, thin = smaller Image)'
+        required: true
+        type: choice
+        options:
+          - none
+          - thin
+        default: none
+      localversion:
+        description: 'Kernel LOCALVERSION suffix (uname -r, default matches stock OnePlus 13R)'
+        required: true
+        type: string
+        default: '-android14-11-o-gffc54a6d2287'
+      build_timestamp:
+        description: 'Kernel build timestamp (uname -v, default matches stock boot.img)'
+        required: true
+        type: string
+        default: 'Mon May 18 10:30:36 UTC 2026'
+      make_release:
+        description: 'Create a GitHub Release with build outputs'
+        required: true
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: OnePlus 13R (6.1.141) - KernelSU Next
+    runs-on: ubuntu-24.04
+    env:
+      COMMON_REV: cf7b6557b83690370e4c49cdc9b4d06c5e9d45bd
+      MODULES_REV: a38d33feb96867ebd75e555f21e81c7b276b9b4f
+      BUILD_TOOLS_REV: d153b7ab4a4956198957e258d4f370e875c53059
+      CLANG_REV: 28b975ada54f8610ed531a6b57253aed10e7c87d
+      AK3_REV: 0b46673ae91aee8d60bd6ee257b4d56d3f6a0114
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            aria2 bc bison build-essential ca-certificates ccache curl dwarves \
+            elfutils file flex git jq kmod libdw-dev libelf-dev liblz4-tool \
+            libncurses-dev libssl-dev libxml2-utils perl pigz python3 rsync \
+            unzip zip zlib1g-dev
+          sudo apt-get clean
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: op13r-6.1.141-${{ inputs.lto }}-${{ inputs.enable_susfs }}-${{ github.run_id }}
+          restore-keys: |
+            op13r-6.1.141-${{ inputs.lto }}-${{ inputs.enable_susfs }}-
+            op13r-6.1.141-
+
+      - name: Configure ccache
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${{ github.workspace }}/.ccache"
+          mkdir -p "$CACHE_DIR"
+          {
+            echo "CCACHE_DIR=$CACHE_DIR"
+            echo "CCACHE_MAXSIZE=8G"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_BASEDIR=${{ github.workspace }}/work"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPRESSION=true"
+            echo "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch OnePlus 13R (6.1.141) sources & toolchains
+        run: |
+          set -euo pipefail
+          WORK="${{ github.workspace }}/work"
+          NPROC="$(nproc)"
+          mkdir -p "$WORK/kernel_platform/common" \
+                   "$WORK/kernel_platform/prebuilts/kernel-build-tools" \
+                   "$WORK/kernel_platform/prebuilts/clang/host/linux-x86" \
+                   "$WORK/AnyKernel3"
+
+          fetch_tar() {
+            local url="$1"
+            local dest="$2"
+            local tmp="/dev/shm/$(basename "$dest")_$$.tar.gz"
+            aria2c -x16 -s16 -k1M --retry-wait=5 --max-tries=5 \
+              -d /dev/shm -o "$(basename "$tmp")" --allow-overwrite=true "$url"
+            tar -I "pigz -p $NPROC" -xf "$tmp" -C "$dest" --strip-components=1 --no-same-owner
+            rm -f "$tmp"
+          }
+
+          fetch_tar "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650/archive/${MODULES_REV}.tar.gz" "$WORK"
+          fetch_tar "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8650/archive/${COMMON_REV}.tar.gz" "$WORK/kernel_platform/common"
+          fetch_tar "https://git.codelinaro.org/clo/la/kernel/prebuilts/build-tools/-/archive/${BUILD_TOOLS_REV}.tar.gz" "$WORK/kernel_platform/prebuilts/kernel-build-tools"
+          fetch_tar "https://git.codelinaro.org/clo/la/kernelplatform/prebuilts-master/clang/host/linux-x86/-/archive/${CLANG_REV}.tar.gz" "$WORK/kernel_platform/prebuilts/clang/host/linux-x86"
+          fetch_tar "https://github.com/WildKernels/AnyKernel3/archive/${AK3_REV}.tar.gz" "$WORK/AnyKernel3"
+
+          mkdir -p "$WORK/kernel_platform/build/prebuilts"
+          ln -sfn "$WORK/kernel_platform/prebuilts/kernel-build-tools" \
+                  "$WORK/kernel_platform/build/prebuilts/kernel-build-tools"
+          ln -sfn common "$WORK/kernel_platform/.source_date_epoch_dir"
+
+          {
+            echo "WORK_DIR=$WORK"
+            echo "KP_DIR=$WORK/kernel_platform"
+            echo "COMMON_DIR=$WORK/kernel_platform/common"
+            echo "AK3_DIR=$WORK/AnyKernel3"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch WildKernels compat helpers & KernelSU Next
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/WildKernels/GKI_KernelSU_SUSFS.git "${{ github.workspace }}/wild-helpers"
+
+          cd "$KP_DIR"
+          rm -f common/android/abi_gki_protected_exports_* || true
+          sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
+
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
+            KSU_BRANCH="dev-susfs"
+          else
+            KSU_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
+            KSU_BRANCH="dev"
+          fi
+
+          git clone --depth=1 -b "$KSU_BRANCH" "$KSU_REPO" KernelSU-Next
+          git -C KernelSU-Next fetch --unshallow --tags origin || true
+          git -C KernelSU-Next submodule update --init --recursive || true
+
+          KSU_SHA="$(git -C KernelSU-Next rev-parse --short HEAD)"
+          BASE_BRANCH="${KSU_BRANCH%%-*}"
+          BASE_COMMIT="$(git -C KernelSU-Next merge-base HEAD "refs/remotes/origin/${BASE_BRANCH}" 2>/dev/null || git -C KernelSU-Next rev-parse HEAD)"
+          KSU_COUNT="$(git -C KernelSU-Next rev-list --count "$BASE_COMMIT")"
+          KSU_TAG="$(git -C KernelSU-Next describe --tags --abbrev=0 "$BASE_COMMIT" 2>/dev/null || echo "unknown")"
+          KSU_VER=$((30000 + KSU_COUNT))
+
+          echo "KSU_VERSION := ${KSU_VER}" >> KernelSU-Next/kernel/Kbuild
+          echo "KSU_VERSION_TAG := \"${KSU_TAG}\"" >> KernelSU-Next/kernel/Kbuild
+          echo "KSU_VER=${KSU_VER}" >> "$GITHUB_ENV"
+          echo "KSU_TAG=${KSU_TAG}" >> "$GITHUB_ENV"
+          echo "KSU_SHA=${KSU_SHA}" >> "$GITHUB_ENV"
+
+          REL_KSU="$(realpath --relative-to="$COMMON_DIR/drivers" "$KP_DIR/KernelSU-Next/kernel")"
+          ln -sfn "$REL_KSU" "$COMMON_DIR/drivers/kernelsu"
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "$COMMON_DIR/drivers/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$COMMON_DIR/drivers/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$COMMON_DIR/drivers/Kconfig" || \
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$COMMON_DIR/drivers/Kconfig"
+
+          if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
+            sed -i 's/$(error "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/$(warning "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/' \
+              "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+          fi
+
+      - name: Apply SUSFS patches (android14-6.1 / 6.1.141)
+        if: ${{ inputs.enable_susfs == true }}
+        run: |
+          set -euo pipefail
+          git clone -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "${{ github.workspace }}/susfs4ksu"
+          cd "${{ github.workspace }}/susfs4ksu"
+          git config user.name "ci"
+          git config user.email "ci@localhost"
+          git fetch https://gitlab.com/pershoot/susfs4ksu.git \
+            6387756d64b3ab9ececefc4523627a9ee05a7519 \
+            161c058fed5544a6573d87124f346dadd5c4962d
+          git cherry-pick 6387756d64b3ab9ececefc4523627a9ee05a7519
+          git cherry-pick 161c058fed5544a6573d87124f346dadd5c4962d
+
+          SUSFS_VER="$(grep '#define SUSFS_VERSION' kernel_patches/include/linux/susfs.h | awk -F'"' '{print $2}')"
+          echo "SUSFS_VER=${SUSFS_VER}" >> "$GITHUB_ENV"
+
+          cd "$COMMON_DIR"
+          cp "${{ github.workspace }}/susfs4ksu/kernel_patches/fs/"* fs/
+          cp "${{ github.workspace }}/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+          cp "${{ github.workspace }}/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch" ./
+
+          # OPLUS 6.1.141 vendor module already exports test_task_ux
+          sed -i '/^EXPORT_SYMBOL_GPL(test_task_ux);$/d' block/blk-mq.c
+
+          # android14-6.1.141 SUSFS hunk context prep
+          python3 "${{ github.workspace }}/wild-helpers/.github/scripts/susfs_guard_priority_helpers.py" fs/susfs.c
+          if ! grep -q 'i_user_ns' include/linux/fs.h; then
+            python3 "${{ github.workspace }}/wild-helpers/.github/scripts/susfs_idmap_compat.py" fs/susfs.c
+          fi
+          grep -q '#include <linux/dma-buf.h>' fs/proc/base.c || \
+            sed -i '/^#include <linux\/cpufreq_times.h>$/a #include <linux/dma-buf.h>' fs/proc/base.c
+          python3 "${{ github.workspace }}/wild-helpers/.github/scripts/susfs_restore_context.py" \
+            50_add_susfs_in_gki-android14-6.1.patch "$PWD"
+
+          patch -p1 < 50_add_susfs_in_gki-android14-6.1.patch
+          rm -f 50_add_susfs_in_gki-android14-6.1.patch
+
+          python3 "${{ github.workspace }}/wild-helpers/.github/scripts/susfs_fdinfo_fanotify_arity.py" "$PWD"
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          fi
+
+      - name: Apply Baseband Guard (optional)
+        if: ${{ inputs.enable_bbg == true }}
+        run: |
+          set -euo pipefail
+          cd "$KP_DIR"
+          if curl -fsSL https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash -s main; then
+            echo "CONFIG_BBG=y" >> "$COMMON_DIR/arch/arm64/configs/gki_defconfig"
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' "$COMMON_DIR/security/Kconfig"
+          else
+            echo "::warning::Baseband Guard setup failed, continuing without BBG"
+          fi
+
+      - name: Configure gki_defconfig & compile Image
+        run: |
+          set -euo pipefail
+          cd "$COMMON_DIR"
+          : > .scmversion
+
+          # Strip test_task_ux export even if SUSFS is disabled
+          sed -i '/^EXPORT_SYMBOL_GPL(test_task_ux);$/d' block/blk-mq.c
+
+          cat >> arch/arm64/configs/gki_defconfig << 'EOF'
+          CONFIG_KSU=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_FRAME_WARN=0
+          EOF
+
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            cat >> arch/arm64/configs/gki_defconfig << 'EOF'
+          CONFIG_KSU_KPROBES_HOOK=n
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          EOF
+          fi
+
+          CLANG_BIN="$(ls -d "$KP_DIR/prebuilts/clang/host/linux-x86/clang-r"*/bin | sort -V | tail -n1)"
+          export PATH="$CLANG_BIN:$KP_DIR/prebuilts/kernel-build-tools/linux-x86/bin:$KP_DIR/prebuilts/kernel-build-tools/linux_musl-x86/bin:$PATH"
+          export ARCH=arm64 SUBARCH=arm64
+          export LLVM=1 LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export PAHOLE="$KP_DIR/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+          export CC="ccache clang" CXX="ccache clang++" HOSTCC="ccache clang" HOSTCXX="ccache clang++"
+          export KBUILD_BUILD_USER="build-user"
+          export KBUILD_BUILD_HOST="build-host"
+          export KBUILD_BUILD_VERSION="1"
+          export KBUILD_BUILD_TIMESTAMP="${{ inputs.build_timestamp }}"
+          export SOURCE_DATE_EPOCH="$(date -u -d "${{ inputs.build_timestamp }}" +%s 2>/dev/null || echo 1779100236)"
+          export KCFLAGS="-Wno-error -D__ANDROID_COMMON_KERNEL__"
+
+          OUT=out
+          mkdir -p "$OUT"
+          make O="$OUT" gki_defconfig
+
+          scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${{ inputs.localversion }}"
+          scripts/config --file "$OUT/.config" -d LOCALVERSION_AUTO || true
+          sed -i 's/scm_version="$(scm_version --short)"/scm_version=""/' scripts/setlocalversion
+
+          scripts/config --file "$OUT/.config" -e LTO_CLANG -d LTO_CLANG_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+          if [ "${{ inputs.lto }}" = "thin" ]; then
+            scripts/config --file "$OUT/.config" -e LTO_CLANG_THIN
+          else
+            scripts/config --file "$OUT/.config" -e LTO_CLANG_NONE
+          fi
+
+          make O="$OUT" olddefconfig
+          make -j"$(nproc)" O="$OUT" headers_install prepare
+          make -j"$(nproc)" O="$OUT" Image
+
+          IMG="$OUT/arch/arm64/boot/Image"
+          [ -s "$IMG" ] || { echo "ERROR: Kernel Image missing"; exit 1; }
+          ls -lh "$IMG"
+          ccache -s || true
+
+      - name: Package AnyKernel3 & Image
+        run: |
+          set -euo pipefail
+          OUT_DIST="${{ github.workspace }}/dist"
+          mkdir -p "$OUT_DIST"
+
+          cp "$COMMON_DIR/out/arch/arm64/boot/Image" "$OUT_DIST/Image"
+          cp "$COMMON_DIR/out/arch/arm64/boot/Image" "$AK3_DIR/Image"
+
+          cd "$AK3_DIR"
+          sed -i 's/do.check_boot_version=.*/do.check_boot_version=0/' anykernel.sh
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            ZIP_NAME="AK3_OP13R_6.1.141_KSUN_${KSU_VER}_SUSFS_${SUSFS_VER}.zip"
+          else
+            ZIP_NAME="AK3_OP13R_6.1.141_KSUN_${KSU_VER}.zip"
+          fi
+          zip -r9 "$OUT_DIST/$ZIP_NAME" ./* -x "*.git*" -x "README.md"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          {
+            echo "## Build Summary (OnePlus 13R - 6.1.141)"
+            echo "- **KernelSU Next:** v${KSU_VER} (\`${KSU_TAG}\`, commit \`${KSU_SHA}\`)"
+            echo "- **SUSFS:** ${SUSFS_VER:-disabled}"
+            echo "- **BBG:** ${{ inputs.enable_bbg }}"
+            echo "- **LTO:** ${{ inputs.lto }}"
+            echo "- **Image SHA256:** \`$(sha256sum "$OUT_DIST/Image" | awk '{print $1}')\`"
+            echo "- **AnyKernel3 SHA256:** \`$(sha256sum "$OUT_DIST/$ZIP_NAME" | awk '{print $1}')\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OP13R-6.1.141-KSUN-${{ inputs.enable_susfs && 'SUSFS' || 'vanilla' }}
+          path: ${{ github.workspace }}/dist/*
+          retention-days: 30
+
+      - name: Create GitHub Release (optional)
+        if: ${{ inputs.make_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: op13r-6.1.141-r${{ github.run_number }}
+          name: "OnePlus 13R 6.1.141 - KernelSU Next (r${{ github.run_number }})"
+          files: ${{ github.workspace }}/dist/*

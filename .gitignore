@@ -1,0 +1,6 @@
+# Do not push large binary images or build outputs to GitHub (>100 MB limit)
+*.img
+*.zip
+Image
+out/
+__pycache__/
