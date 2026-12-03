@@ -51,7 +51,7 @@ on:
         description: 'Create a GitHub Release with build outputs'
         required: true
         type: boolean
-        default: false
+        default: true
 
 jobs:
   build:
@@ -87,7 +87,7 @@ jobs:
             OPT_LOCALVERSION="-android14-11-o-gffc54a6d2287"
             OPT_TIMESTAMP="Mon May 18 10:30:36 UTC 2026"
             OPT_UAPI="5"
-            OPT_RELEASE="false"
+            OPT_RELEASE="true"
           fi
 
           {
@@ -213,6 +213,21 @@ jobs:
             sed -i 's/KERNEL_SU_UAPI_VERSION = 6;/KERNEL_SU_UAPI_VERSION = 5;/' KernelSU-Next/uapi/supercall.h
             echo "Patched KERNEL_SU_UAPI_VERSION=5 for v3.4.2 release APK compatibility"
           fi
+          python3 -c '
+          from pathlib import Path
+          p = Path("KernelSU-Next/kernel/Kbuild")
+          s = p.read_text()
+          extra = ",0x31c:6e8ae860cd720d5dcc23351ca27774ea54dde7edccc8a17c8f0a10761ee735b6,0x31c:dbc17416b19c4307c325a66de97db27a0ebd4bd1894168974a14f0c4e9cd708d"
+          target = "KSU_NEXT_MANAGER_LIST := "
+          assert target in s, "KSU_NEXT_MANAGER_LIST not found"
+          lines = []
+          for line in s.splitlines(True):
+              if line.startswith(target):
+                  line = line.rstrip("\r\n") + extra + "\n"
+              lines.append(line)
+          p.write_text("".join(lines))
+          '
+          grep 'KSU_NEXT_MANAGER_LIST :=' KernelSU-Next/kernel/Kbuild
           echo "KSU_VER=${KSU_VER}" >> "$GITHUB_ENV"
           echo "KSU_TAG=${KSU_TAG}" >> "$GITHUB_ENV"
           echo "KSU_SHA=${KSU_SHA}" >> "$GITHUB_ENV"
