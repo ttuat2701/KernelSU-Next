@@ -49,6 +49,14 @@ jobs:
           '
           grep -n 'home_working_version' "$XML"
 
+      - name: Spoof Package ID
+        if: matrix.spoofed == true
+        working-directory: upstream/manager
+        run: |
+          set -euo pipefail
+          chmod +x spoof
+          ./spoof
+
       - name: Download official v3.4.2 ksud binaries
         run: |
           set -euo pipefail
@@ -59,14 +67,6 @@ jobs:
           curl -fsSL "$BASE_URL/ksud-x86_64-linux-android" -o "$JNI_DIR/x86_64/libksud.so"
           curl -fsSL "$BASE_URL/ksud-riscv64-linux-android" -o "$JNI_DIR/riscv64/libksud.so"
           chmod +x "$JNI_DIR"/arm64-v8a/libksud.so "$JNI_DIR"/x86_64/libksud.so "$JNI_DIR"/riscv64/libksud.so
-
-      - name: Spoof Package ID
-        if: matrix.spoofed == true
-        working-directory: upstream/manager
-        run: |
-          set -euo pipefail
-          chmod +x spoof
-          ./spoof
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -117,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon clean assembleRelease
+          ./gradlew --no-daemon clean assembleRelease --stacktrace
           ls -lh app/build/outputs/apk/release/*.apk
 
       - name: Upload Manager APK artifact
