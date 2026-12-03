@@ -39,6 +39,14 @@ on:
         required: true
         type: string
         default: 'Mon May 18 10:30:36 UTC 2026'
+      uapi_version:
+        description: 'KernelSU UAPI version (5 = matches v3.4.2 release APK, 6 = dev CI APK)'
+        required: true
+        type: choice
+        options:
+          - '5'
+          - '6'
+        default: '5'
       make_release:
         description: 'Create a GitHub Release with build outputs'
         required: true
@@ -70,6 +78,7 @@ jobs:
             OPT_LTO="${{ inputs.lto }}"
             OPT_LOCALVERSION="${{ inputs.localversion }}"
             OPT_TIMESTAMP="${{ inputs.build_timestamp }}"
+            OPT_UAPI="${{ inputs.uapi_version }}"
             OPT_RELEASE="${{ inputs.make_release }}"
           else
             OPT_SUSFS="true"
@@ -77,6 +86,7 @@ jobs:
             OPT_LTO="none"
             OPT_LOCALVERSION="-android14-11-o-gffc54a6d2287"
             OPT_TIMESTAMP="Mon May 18 10:30:36 UTC 2026"
+            OPT_UAPI="5"
             OPT_RELEASE="false"
           fi
 
@@ -86,6 +96,7 @@ jobs:
             echo "OPT_LTO=$OPT_LTO"
             echo "OPT_LOCALVERSION=$OPT_LOCALVERSION"
             echo "OPT_TIMESTAMP=$OPT_TIMESTAMP"
+            echo "OPT_UAPI=$OPT_UAPI"
             echo "OPT_RELEASE=$OPT_RELEASE"
           } >> "$GITHUB_ENV"
 
@@ -198,6 +209,10 @@ jobs:
 
           echo "KSU_VERSION := ${KSU_VER}" >> KernelSU-Next/kernel/Kbuild
           echo "KSU_VERSION_TAG := \"${KSU_TAG}\"" >> KernelSU-Next/kernel/Kbuild
+          if [ "$OPT_UAPI" = "5" ] && [ -f KernelSU-Next/uapi/supercall.h ]; then
+            sed -i 's/KERNEL_SU_UAPI_VERSION = 6;/KERNEL_SU_UAPI_VERSION = 5;/' KernelSU-Next/uapi/supercall.h
+            echo "Patched KERNEL_SU_UAPI_VERSION=5 for v3.4.2 release APK compatibility"
+          fi
           echo "KSU_VER=${KSU_VER}" >> "$GITHUB_ENV"
           echo "KSU_TAG=${KSU_TAG}" >> "$GITHUB_ENV"
           echo "KSU_SHA=${KSU_SHA}" >> "$GITHUB_ENV"
